@@ -1,53 +1,61 @@
 # VibeMail Engine — Contract
 
-This document is the binding contract for the VibeMail Engine backend. If code and this document disagree, the code is wrong until the contract is changed in a reviewed pull request.
+This document is the binding contract for the VibeMail Engine backend. If code and this document disagree, the code is wrong until the contract is changed in a reviewed pull request. The build order is in [`BUILD_SEQUENCE.md`](./BUILD_SEQUENCE.md).
 
-- **Stack:** TypeScript on Node.js, Express, Supabase (Postgres) for storage.
-- **Gmail access:** Google OAuth 2.0 authorization-code flow, handled by this backend.
-- **Scopes requested:** `https://www.googleapis.com/auth/gmail.readonly`, `https://www.googleapis.com/auth/gmail.send`, `https://www.googleapis.com/auth/gmail.modify`.
+- **Stack:** TypeScript on Node.js. Express handles routing, served through Vercel serverless function entry points (§2.5). Supabase (Postgres) handles storage.
+- **Gmail access:** Google OAuth 2.0 authorization-code flow, handled by this backend. Gmail push notifications arrive through Google Cloud Pub/Sub.
+- **Scopes requested:** `openid`, `email`, `https://www.googleapis.com/auth/gmail.readonly`, `https://www.googleapis.com/auth/gmail.send`, `https://www.googleapis.com/auth/gmail.modify`.
 
 ---
 
 ## 1. Acceptance criteria
 
-The project is **complete** when every item below is true on `main`.
+The project is **complete** when every item below is true on `main`. Each build unit's own check is in `BUILD_SEQUENCE.md`. These are the project-level criteria.
 
 ### 1.1 Endpoints
-- [ ] `GET /auth/google/callback` behaves exactly as specified in §3.2.
+- [ ] `GET /auth/google/callback` behaves exactly as specified in §3.2, including the initial sync.
 - [ ] `GET /messages` behaves exactly as specified in §3.3.
 - [ ] `POST /messages/send` behaves exactly as specified in §3.4.
 - [ ] `POST /messages/:id/read` behaves exactly as specified in §3.5.
+- [ ] `POST /webhooks/gmail` behaves exactly as specified in §3.6.
 - [ ] Every error response uses the envelope in §2.2, and every endpoint returns only the error codes listed for it.
+- [ ] All endpoints respond correctly under `vercel dev` (local preview).
 
 ### 1.2 Data
-- [ ] A stored message carries every field in §4, filled from the source listed there.
-- [ ] `GET /messages` upserts every returned message (insert or update by `(user_id, gmail_id)`), so calling it twice leaves no duplicates.
-- [ ] Refresh tokens are encrypted at rest (AES-256-GCM with `TOKEN_ENCRYPTION_KEY`) and never appear in logs or responses.
+- [ ] A stored message carries every field in §4.1, filled from the source listed there.
+- [ ] Every write of a message is an upsert on `(user_id, gmail_id)`, so repeated syncs, list calls and webhook deltas leave no duplicates.
+- [ ] The initial sync stores the 50 most recent messages and records a `history_id` for the account.
+- [ ] A webhook notification applies exactly the delta between the stored `history_id` and the notified one, then moves the stored `history_id` forward.
+- [ ] Refresh and access tokens are encrypted at rest (AES-256-GCM with `TOKEN_ENCRYPTION_KEY`) and never appear in logs or responses.
+- [ ] Token refresh goes through the token persistence listener (§5.2), so the stored tokens always match the ones the Google client is using.
 
 ### 1.3 Quality gates (all must pass in CI)
 - [ ] `tsc --noEmit` passes with `strict: true`.
 - [ ] Lint passes with zero errors.
-- [ ] The full test suite passes (Vitest or Jest, with Supertest against the Express app).
+- [ ] The unit and route test suite passes (Vitest or Jest, with Supertest against the Express app), with Gmail and Supabase replaced by in-memory fakes of the §5 interfaces and no network calls.
 - [ ] **Every typed error case in §3 has at least one test** that asserts both the HTTP status and the `error.code`.
 - [ ] Each endpoint has at least one happy-path test asserting the full response shape.
-- [ ] Gmail and Supabase are reached only through the `GmailClient`, `MessageRepository` and `AccountRepository` interfaces (§5); the tests replace them with in-memory fakes, and no test makes a network call.
-- [ ] The MIME builder for send has unit tests covering: plain send, cc/bcc, reply headers (`In-Reply-To`, `References`), non-ASCII subject (RFC 2047 encoding), and CR/LF injection rejection.
+- [ ] The MIME builder has unit tests covering: plain send, cc/bcc, reply headers (`In-Reply-To`, `References`), non-ASCII subject (RFC 2047 encoding), and CR/LF injection rejection.
 - [ ] The body decoder has unit tests covering: a single-part `text/plain` payload, nested `multipart/alternative`, a message with no `text/plain` part (`body_text = null`), and non-ASCII UTF-8.
+- [ ] The history delta applier has unit tests covering `messagesAdded`, `messagesDeleted`, `labelsAdded`/`labelsRemoved` (including `UNREAD`), a stale notification (notified `historyId` ≤ stored), and the history-expired fallback.
+- [ ] **The integration suite passes against a live Supabase instance with zero skipped tests** (`.skip`, `.todo`, conditional skips and `xit` are all forbidden in that suite).
 
 ### 1.4 Process
-- [ ] The two-session sequencing rule in §6 was followed.
+- [ ] The units in `BUILD_SEQUENCE.md` were built in order, each verified before the next began.
+- [ ] The schema sequencing rule in §6 was followed.
 
 ### 1.5 Out of scope (not needed for "done")
-Deployment, HTML bodies, attachments, push notifications/webhooks, background sync, multiple Gmail accounts per user, and a token-refresh endpoint for the app's own JWT.
+Production deployment (local preview is enough), HTML bodies, attachments, multiple Gmail accounts per user, a refresh endpoint for the app's own JWT, and syncing more than the initial 50 messages in the background (older mail is reached through `GET /messages` paging).
 
 ---
 
 ## 2. Conventions
 
 ### 2.1 Authentication
-- Every endpoint except the OAuth callback requires `Authorization: Bearer <jwt>`.
+- Every endpoint except the OAuth start/callback and the Pub/Sub webhook requires `Authorization: Bearer <jwt>`.
 - The JWT is signed HS256 with `JWT_SECRET`. Claims: `sub` (VibeMail user UUID), `email` (the Gmail address), `iat`, `exp` (`iat` + 24h).
-- The server gets a Gmail access token from the stored refresh token. It may cache access tokens in memory until they expire.
+- The webhook is authenticated with Pub/Sub's OIDC push token instead (§3.6).
+- The cron endpoint is authenticated with `Authorization: Bearer ${CRON_SECRET}` (§3.7).
 
 ### 2.2 Error envelope
 
@@ -68,7 +76,7 @@ interface ApiError {
 | Code | HTTP | Meaning |
 |---|---|---|
 | `VALIDATION_ERROR` | 400 | Request failed schema validation. `details.issues` lists `{ path, message }`. |
-| `UNAUTHENTICATED` | 401 | Missing, malformed, expired, or badly signed JWT. |
+| `UNAUTHENTICATED` | 401 | Missing, malformed, expired, or badly signed JWT or cron secret. |
 | `GMAIL_TOKEN_REVOKED` | 401 | The stored refresh token was rejected by Google (`invalid_grant`), or no account row exists for the user. The client must restart OAuth. |
 | `GMAIL_INSUFFICIENT_SCOPE` | 403 | Google returned 403 `insufficientPermissions`. |
 | `MESSAGE_NOT_FOUND` | 404 | Gmail returned 404 for the message id. |
@@ -80,7 +88,7 @@ interface ApiError {
 | `INTERNAL_ERROR` | 500 | Any unhandled error. The message must not leak internals. |
 | `GMAIL_UPSTREAM_ERROR` | 502 | Google returned 5xx, an unexpected 4xx, or the network call failed or timed out (10s). |
 
-OAuth-only codes are listed in §3.2.
+OAuth-only codes are listed in §3.2 and webhook-only codes in §3.6.
 
 ```ts
 type ErrorCode =
@@ -89,20 +97,30 @@ type ErrorCode =
   | 'REPLY_THREAD_MISMATCH' | 'PAYLOAD_TOO_LARGE' | 'GMAIL_RATE_LIMITED'
   | 'STORAGE_ERROR' | 'INTERNAL_ERROR' | 'GMAIL_UPSTREAM_ERROR'
   | 'OAUTH_ACCESS_DENIED' | 'OAUTH_STATE_INVALID' | 'OAUTH_CODE_MISSING'
-  | 'OAUTH_EXCHANGE_FAILED' | 'OAUTH_SCOPE_INSUFFICIENT' | 'OAUTH_NO_REFRESH_TOKEN';
+  | 'OAUTH_EXCHANGE_FAILED' | 'OAUTH_SCOPE_INSUFFICIENT' | 'OAUTH_NO_REFRESH_TOKEN'
+  | 'INITIAL_SYNC_FAILED'
+  | 'WEBHOOK_UNAUTHENTICATED' | 'WEBHOOK_PAYLOAD_INVALID';
 ```
 
-**Shared errors.** Every authenticated endpoint (§3.3–3.5) can return `UNAUTHENTICATED`, `GMAIL_TOKEN_REVOKED`, `GMAIL_INSUFFICIENT_SCOPE`, `GMAIL_RATE_LIMITED`, `GMAIL_UPSTREAM_ERROR`, `STORAGE_ERROR` and `INTERNAL_ERROR`. The per-endpoint tables below list only the extra codes.
+**Shared errors.** Every Bearer-authenticated endpoint (§3.3–3.5) can return `UNAUTHENTICATED`, `GMAIL_TOKEN_REVOKED`, `GMAIL_INSUFFICIENT_SCOPE`, `GMAIL_RATE_LIMITED`, `GMAIL_UPSTREAM_ERROR`, `STORAGE_ERROR` and `INTERNAL_ERROR`. The per-endpoint tables below list only the extra codes.
 
 ### 2.4 Environment variables
-`PORT`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`, `FRONTEND_URL`, `JWT_SECRET`, `TOKEN_ENCRYPTION_KEY` (32 bytes, base64), `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`. The server refuses to start if any of these is missing.
+`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`, `FRONTEND_URL`, `JWT_SECRET`, `TOKEN_ENCRYPTION_KEY` (32 bytes, base64), `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `GMAIL_PUBSUB_TOPIC` (`projects/<project>/topics/<topic>`), `PUBSUB_PUSH_AUDIENCE`, `PUBSUB_PUSH_SERVICE_ACCOUNT`, `CRON_SECRET`. The app refuses to handle requests if any of these is missing.
+
+### 2.5 Runtime and entry points
+- `src/app.ts` builds and exports the Express app. It never calls `listen()`.
+- Vercel function entry points in `api/` import the app and export it as the handler. `vercel.json` rewrites the public paths in §3 to those functions, so clients never see an `/api` prefix.
+- Functions run on the Node.js runtime (not Edge), with `maxDuration` of at least 30s so the callback's initial sync fits.
+- **Local preview** is `vercel dev`. Tests import `src/app.ts` directly and don't need Vercel.
 
 ---
 
 ## 3. Endpoint contracts
 
+The four core endpoints are §3.2–3.5. The webhook (§3.6) and the supporting endpoints (§3.1, §3.7) are also contractual.
+
 ### 3.1 Supporting endpoint: `GET /auth/google` (start)
-This isn't one of the four core endpoints, but the callback depends on it. It generates a random `state` (32 bytes, base64url) and sets it in an `HttpOnly; Secure; SameSite=Lax` cookie named `vm_oauth_state` (max-age 10 min). It then responds `302` to Google's consent URL with `access_type=offline`, `prompt=consent`, `include_granted_scopes=true`, and the three scopes above.
+This endpoint starts the OAuth flow. It generates a random `state` (32 bytes, base64url) and sets it in an `HttpOnly; Secure; SameSite=Lax` cookie named `vm_oauth_state` (max-age 10 min). It then responds `302` to Google's consent URL with `access_type=offline`, `prompt=consent`, `include_granted_scopes=true`, and the scopes above.
 
 ### 3.2 `GET /auth/google/callback`
 
@@ -121,11 +139,19 @@ interface OAuthCallbackQuery {
 1. If `error` is present: fail with `OAUTH_ACCESS_DENIED`.
 2. If `state` is missing or not equal to the cookie: fail with `OAUTH_STATE_INVALID`. The cookie is cleared in every outcome.
 3. If `code` is missing: fail with `OAUTH_CODE_MISSING`.
-4. Exchange `code` at `https://oauth2.googleapis.com/token`.
-5. Check that the granted scopes include all three required scopes.
-6. Read the user's email from the ID token (`openid email` is also requested) or from `users.getProfile`.
-7. Upsert the account by Google subject/email: encrypt and store the refresh token, then create or reuse the VibeMail user UUID.
-8. Sign the JWT (§2.1).
+4. Exchange `code` at Google's token endpoint.
+5. Check that the granted scopes include every required Gmail scope.
+6. Read `sub` and `email` from the ID token.
+7. Upsert the account (§4.2): encrypt and store the refresh token, access token and expiry, then create or reuse the VibeMail user UUID. If Google returns no `refresh_token` and none is stored, fail with `OAUTH_NO_REFRESH_TOKEN`. From this point on, the token persistence listener (§5.2) handles every later token change.
+8. **Initial sync:**
+   1. Call `users.getProfile` and keep its `historyId` as the starting point.
+   2. Call `users.messages.list` with `maxResults=50`.
+   3. Fetch each message with `users.messages.get` and `format=full`, with a concurrency limit of 10.
+   4. Upsert all 50 messages (§4.1).
+   5. Set `accounts.history_id` to the `historyId` from step i. Taking it before listing means no change between the two calls is lost: replaying it is harmless because writes are upserts.
+   6. If any part of this step fails, fail with `INITIAL_SYNC_FAILED`. The tokens stay stored, so signing in again retries the sync.
+9. **Start the watch:** call `users.watch` with `topicName = GMAIL_PUBSUB_TOPIC` and `labelIds = ["INBOX"]`, then store the returned `expiration` in `accounts.watch_expiration`. If this fails, sign-in still succeeds: the failure is logged and the cron (§3.7) retries the watch.
+10. Sign the JWT (§2.1).
 
 **Success response:** `302 Found`
 ```
@@ -147,6 +173,7 @@ Because this is a browser redirect, errors are sent as a `code` query parameter 
 | `OAUTH_EXCHANGE_FAILED` | The token endpoint returned non-2xx or the network failed. |
 | `OAUTH_SCOPE_INSUFFICIENT` | One or more required scopes were not granted. |
 | `OAUTH_NO_REFRESH_TOKEN` | Google returned no `refresh_token` and none is stored for this account. |
+| `INITIAL_SYNC_FAILED` | Any Gmail or storage failure during step 8. |
 | `STORAGE_ERROR` | Saving the account to Supabase failed. |
 | `INTERNAL_ERROR` | Unhandled error. |
 
@@ -170,7 +197,7 @@ interface ListMessagesQuery {
 **Behaviour**
 1. Call `users.messages.list` with `maxResults`, `pageToken`, `q`.
 2. For each id, call `users.messages.get` with `format=full`. Run these with a concurrency limit of 10.
-3. Parse each message into `StoredMessage` (§4).
+3. Parse each message into `StoredMessage` (§4.1).
 4. Upsert all of them into Supabase in one batch, on the conflict key `(user_id, gmail_id)`.
 5. If any Gmail call or the upsert fails, the request fails. Partial pages are never returned.
 6. Return the messages in the order `users.messages.list` gave them.
@@ -206,14 +233,14 @@ An empty mailbox or no matches returns `200` with `messages: []` and `nextPageTo
 
 | Code | Trigger |
 |---|---|
-| `VALIDATION_ERROR` | `maxResults` isn't an integer in 1–100, or `pageToken`/`q` is over its length limit. |
-| *(shared)* | See §2.3. An invalid `pageToken` that Gmail rejects with 400 maps to `VALIDATION_ERROR`. |
+| `VALIDATION_ERROR` | `maxResults` isn't an integer in 1–100, or `pageToken`/`q` is over its length limit. An invalid `pageToken` that Gmail rejects with 400 also maps here. |
+| *(shared)* | See §2.3. |
 
 ---
 
 ### 3.4 `POST /messages/send`
 
-Sends a plain-text email, optionally as a reply in an existing thread.
+Sends a plain-text email on behalf of the authenticated user, optionally as a reply in an existing thread.
 
 **Request**
 
@@ -238,11 +265,11 @@ interface SendMessageRequest {
    - If `threadId` is given and differs from the target's thread: `REPLY_THREAD_MISMATCH`.
    - If `threadId` is missing, use the target's `thread_id`.
    - Set `In-Reply-To: <target Message-ID>` and `References: <target References> <target Message-ID>`.
-   - If `subject` doesn't already start with `Re:` (case-insensitive), the server does **not** add one. The client controls the subject.
+   - The server never adds `Re:` to the subject. The client controls the subject.
 2. Build an RFC 5322 message: `Content-Type: text/plain; charset=UTF-8`, `Content-Transfer-Encoding: base64`, with the subject RFC 2047-encoded if it has non-ASCII characters. `From` is the account's email.
 3. If the base64url-encoded raw message is over 25 MB: `PAYLOAD_TOO_LARGE`.
 4. Call `users.messages.send` with `{ raw, threadId? }`.
-5. The sent message isn't upserted. It will show up the next time `GET /messages` runs.
+5. The sent message isn't upserted here. It arrives through the webhook delta or the next `GET /messages` call.
 
 **Success response:** `201 Created`
 
@@ -303,16 +330,74 @@ interface MarkReadResponse {
 
 ---
 
-## 4. Data model: stored message
+### 3.6 `POST /webhooks/gmail` (Pub/Sub push receiver)
 
-**Table:** `messages` (the actual DDL is written in Session 2; see §6).
+This endpoint receives Gmail change notifications from a Pub/Sub push subscription and applies the delta to Supabase.
+
+**Request**
+
+```ts
+// Headers: Authorization: Bearer <Google-signed OIDC token>
+interface PubSubPushBody {
+  message: {
+    data: string;         // base64 of JSON: { "emailAddress": string, "historyId": number | string }
+    messageId: string;
+    publishTime: string;
+    attributes?: Record<string, string>;
+  };
+  subscription: string;
+}
+```
+
+**Authentication:** the OIDC token must:
+- be signed by Google, checked against Google's public certificates,
+- have `aud === PUBSUB_PUSH_AUDIENCE`,
+- have `email === PUBSUB_PUSH_SERVICE_ACCOUNT` and `email_verified === true`.
+
+**Behaviour**
+1. Verify the token. If it fails: `WEBHOOK_UNAUTHENTICATED`.
+2. Decode `message.data`. If it doesn't decode to `{ emailAddress, historyId }`: `WEBHOOK_PAYLOAD_INVALID`.
+3. Look up the account by `emailAddress`. If there's no account, acknowledge with `204` and do nothing.
+4. If the notified `historyId` is ≤ the stored `history_id`, acknowledge with `204` and do nothing (a stale or duplicate notification).
+5. Call `users.history.list` with `startHistoryId = stored history_id` and `historyTypes = [messageAdded, messageDeleted, labelAdded, labelRemoved]`, following `nextPageToken` until it runs out. Then apply the records in order:
+   - `messagesAdded`: `users.messages.get` with `format=full`, then upsert (§4.1). A 404 means the message was already deleted, so skip it.
+   - `messagesDeleted`: delete the row `(user_id, gmail_id)` if it exists.
+   - `labelsAdded` / `labelsRemoved`: set `label_ids` to the record's `message.labelIds` and recompute `is_read`. If the row doesn't exist, fetch the message in full and upsert it.
+6. Set `accounts.history_id` to the `historyId` returned by `history.list`. This happens **after** all writes succeed, in the same logical step, so a failure partway through gets retried in full by Pub/Sub.
+7. **History expired:** if `history.list` returns 404 because `startHistoryId` is too old, rerun the initial sync (§3.2 step 8) for this account instead, then acknowledge.
+
+**Responses**
+
+| Outcome | Status | Body |
+|---|---|---|
+| Delta applied, stale or duplicate, or unknown account | `204` | none |
+| Bad or missing OIDC token | `401` | `WEBHOOK_UNAUTHENTICATED` |
+| `message.data` malformed | `400` | `WEBHOOK_PAYLOAD_INVALID`. Pub/Sub needs a dead-letter topic so these aren't retried forever. |
+| Refresh token rejected | `401` | `GMAIL_TOKEN_REVOKED` |
+| Gmail rate-limited or unavailable | `429` / `502` | `GMAIL_RATE_LIMITED` / `GMAIL_UPSTREAM_ERROR`. Pub/Sub retries. |
+| Storage failure | `500` | `STORAGE_ERROR`. Pub/Sub retries. |
+| Unhandled | `500` | `INTERNAL_ERROR` |
+
+### 3.7 Supporting endpoint: `GET /cron/renew-watch`
+Gmail watches expire after 7 days, so this endpoint keeps them alive. A Vercel Cron job in `vercel.json` calls it daily with `Authorization: Bearer ${CRON_SECRET}`; anything else gets `401 UNAUTHENTICATED`. For every account whose `watch_expiration` is null or within 48h, it calls `users.watch` again and stores the new `expiration`. A failure for one account is logged and doesn't stop the others.
+
+The response is `200` with `{ renewed: number, failed: number }`.
+
+---
+
+## 4. Data model
+
+The schema (SQL migrations) is written and merged according to §6. Its tables and columns must match this section exactly.
+
+### 4.1 Stored message — table `messages`
+
 **Unique key:** `(user_id, gmail_id)`.
 **Source:** the Gmail API [`users.messages.get`](https://developers.google.com/gmail/api/reference/rest/v1/users.messages) response with `format=full`, called `msg` below. `header(X)` means the `value` of the first entry in `msg.payload.headers` whose `name` equals `X`, compared case-insensitively.
 
 | Column | Postgres type | TS type | Nullable | Source in Gmail response |
 |---|---|---|---|---|
 | `id` | `uuid` (PK, default `gen_random_uuid()`) | `string` | no | Generated by the database, not from Gmail. |
-| `user_id` | `uuid` (FK → users) | `string` | no | JWT `sub`, not from Gmail. |
+| `user_id` | `uuid` (FK → `accounts.user_id`, on delete cascade) | `string` | no | JWT `sub`, or the account matched by the webhook; not from Gmail. |
 | `gmail_id` | `text` | `string` | no | `msg.id` |
 | `thread_id` | `text` | `string` | no | `msg.threadId` |
 | `label_ids` | `text[]` | `string[]` | no (default `{}`) | `msg.labelIds ?? []` |
@@ -337,16 +422,35 @@ interface MarkReadResponse {
 
 **`StoredMessage` → `MessageDTO` mapping:** `id ← gmail_id`, `threadId ← thread_id`, `labelIds ← label_ids`, `isRead ← is_read`, `snippet`, `from ← from_address`, `to ← to_addresses`, `cc ← cc_addresses`, `subject`, `date ← internal_date.toISOString()`, `bodyText ← body_text`, `rfc822MessageId ← rfc822_message_id`.
 
-**Related storage (not the message model):** the callback's account store needs `user_id`, `email`, `google_sub`, `refresh_token_ciphertext`, `refresh_token_iv`, `refresh_token_tag`, `scopes text[]`, `created_at`, `updated_at`. It is defined by `AccountRepository` (§5) and created in the same Session 2 migration.
+### 4.2 Account — table `accounts`
+
+| Column | Postgres type | Nullable | Source |
+|---|---|---|---|
+| `user_id` | `uuid` (PK, default `gen_random_uuid()`) | no | Generated |
+| `google_sub` | `text` (unique) | no | ID token `sub` |
+| `email` | `text` (unique) | no | ID token `email` |
+| `refresh_token_enc` | `bytea` | no | Token response `refresh_token`, encrypted |
+| `access_token_enc` | `bytea` | yes | Token response `access_token`, encrypted |
+| `access_token_expires_at` | `timestamptz` | yes | Token response `expiry_date` |
+| `token_iv` / `token_tag` | `bytea` | no | AES-GCM IV and auth tag (one pair per encrypted value; the implementation may store them inside the `*_enc` blob instead) |
+| `scopes` | `text[]` | no | Token response `scope`, split on spaces |
+| `history_id` | `text` | yes | `users.getProfile.historyId` at initial sync, then `history.list.historyId` |
+| `watch_expiration` | `timestamptz` | yes | `users.watch` response `expiration` (epoch ms) |
+| `created_at` / `updated_at` | `timestamptz` (default `now()`) | no | Not from Google |
+
+Row-level security is enabled on both tables, and only the service role can read or write them.
 
 ---
 
-## 5. Interfaces (the seam between Session 1 and Session 2)
+## 5. Provider abstraction (build unit 1)
 
-Server logic depends only on these interfaces. Session 1 provides in-memory fakes for tests. Session 2 provides the Supabase implementations and the SQL schema to back them.
+Server logic depends only on these interfaces. Unit 1 is verified when they compile under `strict` and define every method listed here. In-memory fakes back the unit and route tests; the Gmail and Supabase implementations back local preview and the integration suite.
+
+### 5.1 Interfaces
 
 ```ts
-interface GmailClient {
+interface MailProvider {
+  getProfile(userId: string): Promise<{ emailAddress: string; historyId: string }>;
   listMessages(userId: string, p: { maxResults: number; pageToken?: string; q?: string }):
     Promise<{ ids: string[]; nextPageToken: string | null; resultSizeEstimate: number }>;
   getMessage(userId: string, id: string, format: 'full' | 'metadata'): Promise<gmail_v1.Schema$Message>;
@@ -354,37 +458,61 @@ interface GmailClient {
     Promise<{ id: string; threadId: string; labelIds: string[] }>;
   modifyMessage(userId: string, id: string, p: { removeLabelIds?: string[]; addLabelIds?: string[] }):
     Promise<{ id: string; threadId: string; labelIds: string[] }>;
+  listHistory(userId: string, p: { startHistoryId: string; pageToken?: string }):
+    Promise<{ history: gmail_v1.Schema$History[]; historyId: string; nextPageToken: string | null }>;
+  watch(userId: string, p: { topicName: string; labelIds: string[] }):
+    Promise<{ historyId: string; expiration: Date }>;
 }
 
 interface MessageRepository {
-  upsertMany(messages: StoredMessageInput[]): Promise<void>;       // conflict on (user_id, gmail_id)
+  upsertMany(messages: StoredMessageInput[]): Promise<void>;     // conflict on (user_id, gmail_id)
   findByGmailId(userId: string, gmailId: string): Promise<StoredMessage | null>;
-  markRead(userId: string, gmailId: string, labelIds: string[]): Promise<boolean>; // false if no row
+  updateLabels(userId: string, gmailId: string, labelIds: string[]): Promise<boolean>; // false if no row; recomputes is_read
+  deleteByGmailId(userId: string, gmailId: string): Promise<void>;
 }
 
 interface AccountRepository {
-  upsertAccount(a: { googleSub: string; email: string; refreshToken: string; scopes: string[] }):
+  upsertAccount(a: { googleSub: string; email: string; tokens: StoredTokens; scopes: string[] }):
     Promise<{ userId: string }>;
-  getRefreshToken(userId: string): Promise<string | null>;  // decrypted
+  findByEmail(email: string): Promise<Account | null>;
+  getTokens(userId: string): Promise<StoredTokens | null>;        // decrypted
+  saveTokens(userId: string, tokens: Partial<StoredTokens>): Promise<void>;
+  setHistoryId(userId: string, historyId: string): Promise<void>;
+  setWatchExpiration(userId: string, expiration: Date): Promise<void>;
+  listWatchesExpiringBefore(t: Date): Promise<Account[]>;
 }
+
+interface StoredTokens { refreshToken: string; accessToken: string | null; expiresAt: Date | null }
 ```
 
 Errors from implementations are thrown as typed errors (`GmailError` with an HTTP status and reason, `StorageError`). A single Express error middleware maps them to the codes in §2.3.
 
+### 5.2 Token persistence listener (build unit 2)
+- Each Gmail-backed `MailProvider` call uses a `google.auth.OAuth2` client built from `AccountRepository.getTokens(userId)`.
+- The client registers `oauth2Client.on('tokens', t => accounts.saveTokens(userId, t))` before its first request.
+- The listener saves the new `access_token` and `expiry_date` on every refresh. It saves `refresh_token` **only if Google sent one**, so a refresh never overwrites a valid stored refresh token with `undefined`. That rule is what "no token mismatch" means.
+- If refresh returns `invalid_grant`, the call throws `GmailError` mapped to `GMAIL_TOKEN_REVOKED`.
+
 ---
 
-## 6. Sequencing rule: two-session build
+## 6. Sequencing rule: server logic before schema
 
-The build happens in two separate sessions, and they run **strictly in order**:
+**Rule:** server logic ships and its tests pass before the schema is reviewed or merged.
 
-**Session 1: server logic**
-- Delivers: the Express app, all four endpoints and the start endpoint, the interfaces in §5, in-memory fakes, the MIME builder, the body decoder, the error middleware, and the full test suite.
-- Includes **no** SQL, migrations or Supabase schema files. The Supabase repository classes may exist as stubs, but they aren't wired into the tests.
-- **Done when:** every quality gate in §1.3 passes in CI and the work is merged to `main`.
+How that works with `BUILD_SEQUENCE.md`:
 
-**Session 2: schema**
-- Delivers: the Supabase SQL migration(s) for `messages` and the account table, matching §4 and the §5 interfaces exactly. This includes the unique index on `(user_id, gmail_id)`, the `updated_at` trigger, and RLS enabled with service-role-only access. It also delivers the real `SupabaseMessageRepository` / `SupabaseAccountRepository`.
-- **Gate:** the schema pull request may not be opened for review, reviewed or merged until Session 1 is merged and its tests are green on `main`.
-- If the schema needs a change in the §5 interfaces or the §4 fields, that change is made first as a contract update and a Session 1 code change with passing tests. The schema is never allowed to drive the server logic.
+**Phase A: server logic (build units 1–6)**
+- The units are built in order on feature branches and merged to `main` one at a time.
+- Each unit merges only when its `BUILD_SEQUENCE.md` check is met and the mocked test suite (§1.3) passes in CI.
+- Units 2–3 are checked against real Supabase using a **draft migration**. It lives only on the `schema/draft` branch and is applied to a non-production dev Supabase project. It is never merged during Phase A and isn't put up for review. Changing it is free while the server logic settles.
+- The code merged to `main` in Phase A contains no SQL or migration files.
 
-**Rule in one line:** server logic ships and its tests pass before the schema is reviewed or merged.
+**Phase B: schema**
+- Opens only after units 1–6 are on `main` with green CI.
+- The draft migration becomes the real `supabase/migrations/*` pull request, which must match §4 and the §5 repositories exactly. It is reviewed and merged.
+- If review needs a change to §4 or §5, the contract and the server code change first, with green tests, and the schema follows. The schema never drives the server logic.
+
+**Phase C: integration (build unit 7)**
+- Runs after the schema is merged. The merged migration is applied to a live Supabase instance (a dedicated test project, or local `supabase start` in CI).
+- The integration suite runs against it with zero skipped tests.
+- The project is done when Phase C is green and §1 is satisfied.
