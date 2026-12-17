@@ -49,7 +49,7 @@ Neither session edits the other session's folders. If the schema needs a server 
 
 - **Errors:** every error response uses the `CONTRACT.md` error envelope: `{ error: { code, message, details? } }`. Throw typed errors (`GmailError`, `StorageError`), and let the single Express error middleware map them to codes.
 - **Pagination:** every list endpoint uses cursor-based pagination. A request takes an opaque cursor (`pageToken`) and the response returns the next one (`nextPageToken`, or `null` on the last page). Never use offsets or page numbers.
-- **Base path:** every client-facing endpoint lives under `/api/v1`.
+- **Base path:** every client-facing endpoint lives under `/api/v1` (`CONTRACT.md` §2.0).
   - The **Pub/Sub webhook is the exception.** It lives at `/webhook/gmail`, not under `/api/v1`.
 - **Auth:** JWT Bearer authentication (`Authorization: Bearer <jwt>`) on every endpoint except the OAuth callback.
   - The OAuth start redirect is also open, because it starts the login.

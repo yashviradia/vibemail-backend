@@ -13,11 +13,11 @@ This document is the binding contract for the VibeMail Engine backend. If code a
 The project is **complete** when every item below is true on `main`. Each build unit's own check is in `BUILD_SEQUENCE.md`. These are the project-level criteria.
 
 ### 1.1 Endpoints
-- [ ] `GET /auth/google/callback` behaves exactly as specified in §3.2, including the initial sync.
-- [ ] `GET /messages` behaves exactly as specified in §3.3.
-- [ ] `POST /messages/send` behaves exactly as specified in §3.4.
-- [ ] `POST /messages/:id/read` behaves exactly as specified in §3.5.
-- [ ] `POST /webhooks/gmail` behaves exactly as specified in §3.6.
+- [ ] `GET /api/v1/auth/google/callback` behaves exactly as specified in §3.2, including the initial sync.
+- [ ] `GET /api/v1/messages` behaves exactly as specified in §3.3.
+- [ ] `POST /api/v1/messages/send` behaves exactly as specified in §3.4.
+- [ ] `POST /api/v1/messages/:id/read` behaves exactly as specified in §3.5.
+- [ ] `POST /webhook/gmail` behaves exactly as specified in §3.6.
 - [ ] Every error response uses the envelope in §2.2, and every endpoint returns only the error codes listed for it.
 - [ ] All endpoints respond correctly under `vercel dev` (local preview).
 
@@ -45,14 +45,21 @@ The project is **complete** when every item below is true on `main`. Each build 
 - [ ] The schema sequencing rule in §6 was followed.
 
 ### 1.5 Out of scope (not needed for "done")
-Production deployment (local preview is enough), HTML bodies, attachments, multiple Gmail accounts per user, a refresh endpoint for the app's own JWT, and syncing more than the initial 50 messages in the background (older mail is reached through `GET /messages` paging).
+Production deployment (local preview is enough), HTML bodies, attachments, multiple Gmail accounts per user, a refresh endpoint for the app's own JWT, and syncing more than the initial 50 messages in the background (older mail is reached through `GET /api/v1/messages` paging).
 
 ---
 
 ## 2. Conventions
 
+### 2.0 Paths, pagination and polling
+- **Base path:** every client-facing endpoint lives under `/api/v1`.
+- **Exceptions:** the Pub/Sub webhook lives at `/webhook/gmail`, and the cron endpoint at `/cron/renew-watch`. Neither is under `/api/v1`, because neither is called by clients.
+- `GOOGLE_REDIRECT_URI` must point to `/api/v1/auth/google/callback`.
+- **Pagination:** every list endpoint is cursor-based. A request takes an opaque `pageToken` and the response returns `nextPageToken`, which is `null` on the last page. Offsets and page numbers are never used.
+- **No polling:** the backend never polls Gmail for new messages. New mail arrives only through Pub/Sub push to `/webhook/gmail` (§3.6).
+
 ### 2.1 Authentication
-- Every endpoint except the OAuth start/callback and the Pub/Sub webhook requires `Authorization: Bearer <jwt>`.
+- Every `/api/v1` endpoint requires `Authorization: Bearer <jwt>`, except the OAuth callback and the OAuth start redirect, which begins the login.
 - The JWT is signed HS256 with `JWT_SECRET`. Claims: `sub` (VibeMail user UUID), `email` (the Gmail address), `iat`, `exp` (`iat` + 24h).
 - The webhook is authenticated with Pub/Sub's OIDC push token instead (§3.6).
 - The cron endpoint is authenticated with `Authorization: Bearer ${CRON_SECRET}` (§3.7).
@@ -109,7 +116,8 @@ type ErrorCode =
 
 ### 2.5 Runtime and entry points
 - `src/app.ts` builds and exports the Express app. It never calls `listen()`.
-- Vercel function entry points in `api/` import the app and export it as the handler. `vercel.json` rewrites the public paths in §3 to those functions, so clients never see an `/api` prefix.
+- The Express app mounts the client routes under `/api/v1`, plus `/webhook/gmail` and `/cron/renew-watch`.
+- A single Vercel function entry point, `api/index.ts`, imports the app and exports it as the handler. `vercel.json` rewrites `/api/v1/(.*)`, `/webhook/(.*)` and `/cron/(.*)` to that function, so the public paths in §3 are served unchanged.
 - Functions run on the Node.js runtime (not Edge), with `maxDuration` of at least 30s so the callback's initial sync fits.
 - **Local preview** is `vercel dev`. Tests import `src/app.ts` directly and don't need Vercel.
 
@@ -119,10 +127,10 @@ type ErrorCode =
 
 The four core endpoints are §3.2–3.5. The webhook (§3.6) and the supporting endpoints (§3.1, §3.7) are also contractual.
 
-### 3.1 Supporting endpoint: `GET /auth/google` (start)
+### 3.1 Supporting endpoint: `GET /api/v1/auth/google` (start)
 This endpoint starts the OAuth flow. It generates a random `state` (32 bytes, base64url) and sets it in an `HttpOnly; Secure; SameSite=Lax` cookie named `vm_oauth_state` (max-age 10 min). It then responds `302` to Google's consent URL with `access_type=offline`, `prompt=consent`, `include_granted_scopes=true`, and the scopes above.
 
-### 3.2 `GET /auth/google/callback`
+### 3.2 `GET /api/v1/auth/google/callback`
 
 **Request** (sent by Google's redirect)
 
@@ -179,7 +187,7 @@ Because this is a browser redirect, errors are sent as a `code` query parameter 
 
 ---
 
-### 3.3 `GET /messages`
+### 3.3 `GET /api/v1/messages`
 
 Fetches a page of messages live from Gmail, upserts each one into Supabase, and returns them.
 
@@ -238,7 +246,7 @@ An empty mailbox or no matches returns `200` with `messages: []` and `nextPageTo
 
 ---
 
-### 3.4 `POST /messages/send`
+### 3.4 `POST /api/v1/messages/send`
 
 Sends a plain-text email on behalf of the authenticated user, optionally as a reply in an existing thread.
 
@@ -269,7 +277,7 @@ interface SendMessageRequest {
 2. Build an RFC 5322 message: `Content-Type: text/plain; charset=UTF-8`, `Content-Transfer-Encoding: base64`, with the subject RFC 2047-encoded if it has non-ASCII characters. `From` is the account's email.
 3. If the base64url-encoded raw message is over 25 MB: `PAYLOAD_TOO_LARGE`.
 4. Call `users.messages.send` with `{ raw, threadId? }`.
-5. The sent message isn't upserted here. It arrives through the webhook delta or the next `GET /messages` call.
+5. The sent message isn't upserted here. It arrives through the webhook delta or the next `GET /api/v1/messages` call.
 
 **Success response:** `201 Created`
 
@@ -293,7 +301,7 @@ interface SendMessageResponse {
 
 ---
 
-### 3.5 `POST /messages/:id/read`
+### 3.5 `POST /api/v1/messages/:id/read`
 
 Marks one message as read in Gmail and mirrors the change in Supabase. It is idempotent.
 
@@ -330,7 +338,7 @@ interface MarkReadResponse {
 
 ---
 
-### 3.6 `POST /webhooks/gmail` (Pub/Sub push receiver)
+### 3.6 `POST /webhook/gmail` (Pub/Sub push receiver)
 
 This endpoint receives Gmail change notifications from a Pub/Sub push subscription and applies the delta to Supabase.
 
@@ -495,21 +503,28 @@ Errors from implementations are thrown as typed errors (`GmailError` with an HTT
 
 ---
 
-## 6. Sequencing rule: server logic before schema
+## 6. Sequencing rule: two-session build
 
 **Rule:** server logic ships and its tests pass before the schema is reviewed or merged.
+
+The work is split between two sessions, and each owns its own folders. Neither session writes to the other's folders.
+
+| Session | Branch | Owns |
+|---|---|---|
+| Server logic | `main` | `src/`, `api/` |
+| Schema | `schema` | `supabase/migrations/`, `types/` (generated Supabase database types) |
 
 How that works with `BUILD_SEQUENCE.md`:
 
 **Phase A: server logic (build units 1–6)**
 - The units are built in order on feature branches and merged to `main` one at a time.
-- Each unit merges only when its `BUILD_SEQUENCE.md` check is met and the mocked test suite (§1.3) passes in CI.
-- Units 2–3 are checked against real Supabase using a **draft migration**. It lives only on the `schema/draft` branch and is applied to a non-production dev Supabase project. It is never merged during Phase A and isn't put up for review. Changing it is free while the server logic settles.
-- The code merged to `main` in Phase A contains no SQL or migration files.
+- Each unit merges only when its `BUILD_SEQUENCE.md` check is met and `npm test`, the mocked suite (§1.3), exits 0 in CI.
+- Units 2–3 are checked against real Supabase using a **draft migration**. It lives only on the `schema` branch and is applied to a non-production dev Supabase project. It is never merged during Phase A and isn't put up for review. Changing it is free while the server logic settles.
+- The code merged to `main` in Phase A contains no SQL, migration or `types/` files.
 
 **Phase B: schema**
-- Opens only after units 1–6 are on `main` with green CI.
-- The draft migration becomes the real `supabase/migrations/*` pull request, which must match §4 and the §5 repositories exactly. It is reviewed and merged.
+- Opens only after units 1–6 are on `main` and `npm test` exits 0 there.
+- The `schema` branch becomes the `supabase/migrations/*` and `types/` pull request, which must match §4 and the §5 repositories exactly. It is reviewed and merged.
 - If review needs a change to §4 or §5, the contract and the server code change first, with green tests, and the schema follows. The schema never drives the server logic.
 
 **Phase C: integration (build unit 7)**
