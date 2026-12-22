@@ -1,0 +1,5 @@
+.env*
+.worktreeinclude
+node_modules/
+dist/
+.vercel/
